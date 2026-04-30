@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-company-discovery"
+version = "0.1.0"
+description = "Discover early AI startups from new .ai domains and web signals"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "requests>=2.31.0",
+    "pandas>=2.0.0",
+    "beautifulsoup4>=4.12.0",
+    "streamlit>=1.28.0",
+    "APScheduler>=3.10.0",
+    "python-dotenv>=1.0.0",
+    "dnspython>=2.6.0",
+    "python-whois>=0.8.0",
+    "scikit-learn>=1.3.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+browser = ["playwright>=1.40.0"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["discovery*"]
+
+[project.scripts]
+discovery = "discovery.cli:main"
