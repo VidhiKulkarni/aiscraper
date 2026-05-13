@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sqlite3
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -44,13 +43,33 @@ def _pick_column(df: pd.DataFrame, candidates: list[str]) -> str | None:
     return None
 
 
-_INSERT_SQL = """
-INSERT OR IGNORE INTO domains (domain, tld, registered_date, first_seen_by_us)
-VALUES (?, ?, ?, ?)
-"""
+def _is_postgres_conn(conn: Any) -> bool:
+    return conn.__class__.__module__.startswith("psycopg")
 
 
-def _ingest_txt_streaming(conn: sqlite3.Connection, path: Path, now_iso: str, batch_size: int = 4000) -> int:
+def _insert_sql(conn: Any) -> str:
+    if _is_postgres_conn(conn):
+        return """
+        INSERT INTO domains (domain, tld, registered_date, first_seen_by_us)
+        VALUES (%s, %s, %s, %s)
+        ON CONFLICT (domain) DO NOTHING
+        """
+    return """
+    INSERT OR IGNORE INTO domains (domain, tld, registered_date, first_seen_by_us)
+    VALUES (?, ?, ?, ?)
+    """
+
+
+def _insert_batch(conn: Any, batch: list[tuple[str, str, str | None, str]]) -> int:
+    if not batch:
+        return 0
+    with conn.cursor() as cur:
+        cur.executemany(_insert_sql(conn), batch)
+        rowcount = getattr(cur, "rowcount", 0) or 0
+    return max(0, int(rowcount))
+
+
+def _ingest_txt_streaming(conn: Any, path: Path, now_iso: str, batch_size: int = 4000) -> int:
     """Line-by-line .txt ingest — avoids loading ~1M rows into pandas + slow iterrows()."""
     batch: list[tuple[str, str, str | None, str]] = []
     new_count = 0
@@ -62,14 +81,10 @@ def _ingest_txt_streaming(conn: sqlite3.Connection, path: Path, now_iso: str, ba
             tld = d.rsplit(".", 1)[-1]
             batch.append((d, tld, None, now_iso))
             if len(batch) >= batch_size:
-                before = conn.total_changes
-                conn.executemany(_INSERT_SQL, batch)
-                new_count += conn.total_changes - before
+                new_count += _insert_batch(conn, batch)
                 batch.clear()
     if batch:
-        before = conn.total_changes
-        conn.executemany(_INSERT_SQL, batch)
-        new_count += conn.total_changes - before
+        new_count += _insert_batch(conn, batch)
     return new_count
 
 
@@ -136,14 +151,10 @@ class DomainIngestor:
                     reg_val = str(row[reg_col])
                 batch.append((domain, tld, reg_val, now_iso))
                 if len(batch) >= batch_size:
-                    before = conn.total_changes
-                    conn.executemany(_INSERT_SQL, batch)
-                    new_count += conn.total_changes - before
+                    new_count += _insert_batch(conn, batch)
                     batch.clear()
             if batch:
-                before = conn.total_changes
-                conn.executemany(_INSERT_SQL, batch)
-                new_count += conn.total_changes - before
+                new_count += _insert_batch(conn, batch)
             conn.commit()
 
         print(f"Ingested {new_count} new domains from {display_name}")

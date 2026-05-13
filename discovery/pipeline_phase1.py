@@ -15,6 +15,10 @@ def _bool_int(v: bool) -> int:
     return 1 if v else 0
 
 
+def _is_postgres_conn(conn) -> bool:
+    return conn.__class__.__module__.startswith("psycopg")
+
+
 def _persist_row(
     conn,
     d: str,
@@ -31,33 +35,34 @@ def _persist_row(
     whois = item.get("whois") or {}
     age = whois.get("domain_age_days")
     age_sql = int(age) if isinstance(age, (int, float)) and age >= 0 else None
+    ph = "%s" if _is_postgres_conn(conn) else "?"
 
     conn.execute(
-        """
+        f"""
         UPDATE domains SET
-            website_status = ?,
-            html_title = ?,
-            meta_description = ?,
-            text_excerpt = ?,
-            has_about_page = ?,
-            has_hiring_page = ?,
-            has_github_link = ?,
-            has_email_contact = ?,
-            has_mx_valid_email = ?,
-            filter_passed = ?,
-            spam_reason = ?,
-            score = ?,
-            score_rationale = ?,
-            ai_keyword_score = ?,
-            ai_keywords_json = ?,
-            content_quality_score = ?,
-            email_validation_json = ?,
-            redirect_chain_json = ?,
-            js_rendered = ?,
-            whois_json = ?,
-            domain_age_days = ?,
+            website_status = {ph},
+            html_title = {ph},
+            meta_description = {ph},
+            text_excerpt = {ph},
+            has_about_page = {ph},
+            has_hiring_page = {ph},
+            has_github_link = {ph},
+            has_email_contact = {ph},
+            has_mx_valid_email = {ph},
+            filter_passed = {ph},
+            spam_reason = {ph},
+            score = {ph},
+            score_rationale = {ph},
+            ai_keyword_score = {ph},
+            ai_keywords_json = {ph},
+            content_quality_score = {ph},
+            email_validation_json = {ph},
+            redirect_chain_json = {ph},
+            js_rendered = {ph},
+            whois_json = {ph},
+            domain_age_days = {ph},
             updated_at = CURRENT_TIMESTAMP
-        WHERE domain = ?
+        WHERE domain = {ph}
         """,
         (
             website_status,
@@ -90,6 +95,7 @@ def run_phase1_enrichment(
     db_path: str,
     limit: int = 100,
     filter_score_threshold: int = 40,
+    recheck_after_days: int | None = None,
 ) -> int:
     enricher = WebsiteEnricher()
     updated = 0
@@ -98,16 +104,65 @@ def run_phase1_enrichment(
     with db_session(db_path) as conn:
         init_db(conn)
         migrate_domains_columns(conn)
-        rows = conn.execute(
-            """
-            SELECT id, domain, html_title, meta_description
-            FROM domains
-            WHERE website_status IS NULL
-            ORDER BY created_at DESC
-            LIMIT ?
-            """,
-            (limit,),
-        ).fetchall()
+        is_pg = _is_postgres_conn(conn)
+        if recheck_after_days is None:
+            rows = conn.execute(
+                f"""
+                SELECT id, domain, html_title, meta_description
+                FROM domains
+                WHERE website_status IS NULL
+                ORDER BY created_at DESC
+                LIMIT {"%s" if is_pg else "?"}
+                """,
+                (limit,),
+            ).fetchall()
+        else:
+            days = max(1, int(recheck_after_days))
+            if is_pg:
+                rows = conn.execute(
+                    """
+                    SELECT id, domain, html_title, meta_description
+                    FROM domains
+                    WHERE
+                        NOT (
+                            COALESCE(website_status, '') = 'alive'
+                            AND COALESCE(filter_passed, 0) = 1
+                        )
+                        AND (
+                            website_status IS NULL
+                            OR website_status = 'dead'
+                            OR website_status = 'filtered_out'
+                            OR COALESCE(BTRIM(text_excerpt), '') = ''
+                        )
+                        AND updated_at <= (NOW() - (%s * INTERVAL '1 day'))
+                    ORDER BY updated_at ASC
+                    LIMIT %s
+                    """,
+                    (days, limit),
+                ).fetchall()
+            else:
+                modifier = f"-{days} days"
+                rows = conn.execute(
+                    """
+                    SELECT id, domain, html_title, meta_description
+                    FROM domains
+                    WHERE
+                        NOT (
+                            TRIM(COALESCE(website_status, '')) = 'alive'
+                            AND COALESCE(filter_passed, 0) = 1
+                        )
+                        AND (
+                            website_status IS NULL
+                            OR website_status = 'dead'
+                            OR website_status = 'filtered_out'
+                            OR TRIM(COALESCE(text_excerpt, '')) = ''
+                        )
+                        AND datetime(updated_at) <= datetime('now', ?)
+                    ORDER BY updated_at ASC
+                    LIMIT ?
+                    """,
+                    (modifier, limit),
+                ).fetchall()
 
         domains = [r["domain"] for r in rows]
         by_domain = {r["domain"]: dict(r) for r in rows}
@@ -217,7 +272,7 @@ def run_phase1_enrichment(
             )
             if p_ml is not None:
                 conn.execute(
-                    "UPDATE domains SET ml_real_prob = ? WHERE domain = ?",
+                    f"UPDATE domains SET ml_real_prob = {'%s' if is_pg else '?'} WHERE domain = {'%s' if is_pg else '?'}",
                     (p_ml, d),
                 )
             updated += 1
@@ -230,8 +285,9 @@ def run_phase1_enrichment(
 
 def save_human_feedback(db_path: str, domain: str, label: str) -> bool:
     with db_session(db_path) as conn:
+        ph = "%s" if _is_postgres_conn(conn) else "?"
         cur = conn.execute(
-            "UPDATE domains SET human_label = ?, updated_at = CURRENT_TIMESTAMP WHERE domain = ?",
+            f"UPDATE domains SET human_label = {ph}, updated_at = CURRENT_TIMESTAMP WHERE domain = {ph}",
             (label, domain.lower().strip()),
         )
         conn.commit()
@@ -242,9 +298,10 @@ def save_human_feedback_bulk(db_path: str, domains: list[str], label: str) -> in
     """Apply the same label to many domains."""
     n = 0
     with db_session(db_path) as conn:
+        ph = "%s" if _is_postgres_conn(conn) else "?"
         for d in domains:
             cur = conn.execute(
-                "UPDATE domains SET human_label = ?, updated_at = CURRENT_TIMESTAMP WHERE domain = ?",
+                f"UPDATE domains SET human_label = {ph}, updated_at = CURRENT_TIMESTAMP WHERE domain = {ph}",
                 (label, d.lower().strip()),
             )
             n += cur.rowcount

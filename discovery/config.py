@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+from urllib.parse import urlparse
 
 try:
     from dotenv import load_dotenv
@@ -10,7 +11,8 @@ except ImportError:
     pass
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_DB_PATH = os.getenv("STARTUPS_DB_PATH", str(PROJECT_ROOT / "data" / "startups.db"))
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+DEFAULT_DB_PATH = DATABASE_URL or os.getenv("STARTUPS_DB_PATH", str(PROJECT_ROOT / "data" / "startups.db"))
 DATA_DIR = Path(os.getenv("DISCOVERY_DATA_DIR", str(PROJECT_ROOT / "data")))
 DOMAIN_METADATA_CSV_URL = os.getenv("DOMAIN_METADATA_CSV_URL", "")
 DOMAIN_METADATA_COOKIE = os.getenv("DOMAIN_METADATA_COOKIE", "")
@@ -43,3 +45,24 @@ PRODUCT_HUNT_TOKEN = os.getenv("PRODUCT_HUNT_TOKEN", "")
 USE_PLAYWRIGHT = os.getenv("USE_PLAYWRIGHT", "").lower() in ("1", "true", "yes")
 ENABLE_WHOIS_ENRICH = os.getenv("ENABLE_WHOIS_ENRICH", "").lower() in ("1", "true", "yes")
 PARKED_HOSTS_FILE = os.getenv("PARKED_HOSTS_FILE", "")
+
+
+def is_network_database_url(path: str) -> bool:
+    """True for Postgres-style URLs (never show full string in Streamlit)."""
+    return path.strip().lower().startswith(("postgres://", "postgresql://"))
+
+
+def describe_database_for_ui(path: str) -> str:
+    """Host/db summary only — safe for sidebar (no password)."""
+    if not path.strip():
+        return "(not configured)"
+    if not is_network_database_url(path):
+        return path
+    try:
+        u = urlparse(path)
+        host = u.hostname or "?"
+        port = f":{u.port}" if u.port else ""
+        name = (u.path or "").strip("/") or "postgres"
+        return f"PostgreSQL @ {host}{port}/{name} (credentials in environment)"
+    except Exception:
+        return "PostgreSQL (connection details hidden)"

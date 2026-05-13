@@ -13,12 +13,10 @@ from bs4 import BeautifulSoup
 from discovery.advanced_scorer import AdvancedStartupScorer
 from discovery.config import (
     DEFAULT_DB_PATH,
-    GITHUB_TOKEN,
     LINKEDIN_ACCESS_TOKEN,
     TWITTER_BEARER_TOKEN,
 )
 from discovery.database import db_session, domain_id_for, json_dumps_safe
-from discovery.github_enricher import GitHubEnricher
 from discovery.hiring_enricher import HiringEnricher
 from discovery.linkedin_enricher import LinkedInAPIEnricher
 from discovery.social_enricher import SocialEnricher
@@ -51,7 +49,6 @@ class EnrichmentOrchestrator:
     ):
         tokens = api_tokens or {}
         self.db_path = db_path
-        self.github = GitHubEnricher(tokens.get("github") or GITHUB_TOKEN)
         self.linkedin_api = LinkedInAPIEnricher(tokens.get("linkedin") or LINKEDIN_ACCESS_TOKEN)
         self.twitter = SocialEnricher(tokens.get("twitter") or TWITTER_BEARER_TOKEN)
         self.hiring = HiringEnricher()
@@ -78,24 +75,7 @@ class EnrichmentOrchestrator:
 
         enriched["linkedin"] = self.linkedin_api.search_company_by_domain(domain)
 
-        gh_org = self.github.search_company_org(brand, domain)
         emails = _extract_emails(html_content)
-        gh_people = self.github.search_founder_by_email(emails) if emails else {"found_accounts": []}
-        accounts = gh_people.get("found_accounts") or []
-        enriched["github"] = {
-            **gh_org,
-            "found": bool(gh_org.get("found")) or bool(accounts),
-            "found_accounts": accounts,
-            "total_public_repos": int(gh_people.get("total_public_repos") or 0)
-            + len(gh_org.get("repos") or []),
-            "total_followers": int(gh_people.get("total_followers") or 0),
-        }
-        if gh_org.get("org_name"):
-            act = self.github.check_org_activity(gh_org["org_name"])
-            enriched["github"]["org_activity"] = act
-            enriched["github"]["has_active_development"] = act.get("has_active_development")
-            enriched["github"]["org_total_stars"] = act.get("total_stars")
-            enriched["github"]["last_commit_days_ago"] = act.get("last_commit_days_ago")
 
         enriched["hiring"] = self.hiring.check_for_hiring_page(domain, html_content)
 
@@ -113,11 +93,12 @@ class EnrichmentOrchestrator:
         enriched: dict[str, Any],
         html_content: str,
     ) -> dict[str, Any]:
+        ph = "%s" if conn.__class__.__module__.startswith("psycopg") else "?"
         row = conn.execute(
-            """
+            f"""
             SELECT domain, tld, website_status, html_title, meta_description, text_excerpt,
                    has_about_page, has_hiring_page
-            FROM domains WHERE domain = ?
+            FROM domains WHERE domain = {ph}
             """,
             (domain,),
         ).fetchone()
@@ -146,19 +127,21 @@ class EnrichmentOrchestrator:
         now = _utc_now()
 
         with db_session(self.db_path) as conn:
+            is_pg = conn.__class__.__module__.startswith("psycopg")
+            sql_ph = "%s" if is_pg else "?"
             did = domain_id_for(conn, domain)
             if did is None:
                 return
 
             conn.execute(
-                """
+                f"""
                 UPDATE domains SET
-                    score_overall = ?,
-                    score_breakdown = ?,
-                    category = ?,
-                    last_enriched = ?,
+                    score_overall = {sql_ph},
+                    score_breakdown = {sql_ph},
+                    category = {sql_ph},
+                    last_enriched = {sql_ph},
                     updated_at = CURRENT_TIMESTAMP
-                WHERE id = ?
+                WHERE id = {sql_ph}
                 """,
                 (score, breakdown_json, category, now, did),
             )
@@ -166,10 +149,10 @@ class EnrichmentOrchestrator:
             li = enriched.get("linkedin") or {}
             if li.get("found"):
                 conn.execute(
-                    """
+                    f"""
                     INSERT INTO domain_linkedin
                     (domain_id, company_name, linkedin_url, founded_year, employee_count, description, last_updated)
-                    VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    VALUES ({sql_ph}, {sql_ph}, {sql_ph}, {sql_ph}, {sql_ph}, {sql_ph}, CURRENT_TIMESTAMP)
                     ON CONFLICT(domain_id) DO UPDATE SET
                         company_name = excluded.company_name,
                         linkedin_url = excluded.linkedin_url,
@@ -188,50 +171,12 @@ class EnrichmentOrchestrator:
                     ),
                 )
 
-            gh = enriched.get("github") or {}
-            org_name = gh.get("org_name")
-            lcd = gh.get("last_commit_days_ago")
-            lcd_sql = int(lcd) if isinstance(lcd, (int, float)) else None
-            conn.execute(
-                """
-                INSERT INTO domain_github
-                (domain_id, org_found, org_name, org_url, public_repos, org_members, top_repos, founder_accounts,
-                 org_activity_json, last_commit_days_ago, has_active_development, last_updated)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-                ON CONFLICT(domain_id) DO UPDATE SET
-                    org_found = excluded.org_found,
-                    org_name = excluded.org_name,
-                    org_url = excluded.org_url,
-                    public_repos = excluded.public_repos,
-                    org_members = excluded.org_members,
-                    top_repos = excluded.top_repos,
-                    founder_accounts = excluded.founder_accounts,
-                    org_activity_json = excluded.org_activity_json,
-                    last_commit_days_ago = excluded.last_commit_days_ago,
-                    has_active_development = excluded.has_active_development,
-                    last_updated = CURRENT_TIMESTAMP
-                """,
-                (
-                    did,
-                    1 if gh.get("found") else 0,
-                    org_name,
-                    f"https://github.com/{org_name}" if org_name else None,
-                    len(gh.get("repos") or []),
-                    int(gh.get("members") or 0),
-                    json_dumps_safe(gh.get("repos")),
-                    json_dumps_safe(gh.get("found_accounts")),
-                    json_dumps_safe(gh.get("org_activity")),
-                    lcd_sql,
-                    1 if gh.get("has_active_development") else 0,
-                ),
-            )
-
             hi = enriched.get("hiring") or {}
             conn.execute(
-                """
+                f"""
                 INSERT INTO domain_hiring
                 (domain_id, is_hiring, hiring_platform, careers_url, job_count, jobs, last_updated)
-                VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                VALUES ({sql_ph}, {sql_ph}, {sql_ph}, {sql_ph}, {sql_ph}, {sql_ph}, CURRENT_TIMESTAMP)
                 ON CONFLICT(domain_id) DO UPDATE SET
                     is_hiring = excluded.is_hiring,
                     hiring_platform = excluded.hiring_platform,
@@ -254,11 +199,11 @@ class EnrichmentOrchestrator:
             ph = enriched.get("product_hunt") or {}
             sl = enriched.get("social_links") or {}
             conn.execute(
-                """
+                f"""
                 INSERT INTO domain_social
                 (domain_id, twitter_handle, twitter_followers, twitter_verified, recent_tweets,
                  product_hunt_found, product_hunt_votes, social_links, last_updated)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                VALUES ({sql_ph}, {sql_ph}, {sql_ph}, {sql_ph}, {sql_ph}, {sql_ph}, {sql_ph}, {sql_ph}, CURRENT_TIMESTAMP)
                 ON CONFLICT(domain_id) DO UPDATE SET
                     twitter_handle = excluded.twitter_handle,
                     twitter_followers = excluded.twitter_followers,
@@ -301,14 +246,15 @@ class EnrichmentOrchestrator:
 
     def enrich_new_domains_batch(self, limit: int = 50, min_phase1_score: int = 40) -> int:
         with db_session(self.db_path) as conn:
+            ph = "%s" if conn.__class__.__module__.startswith("psycopg") else "?"
             rows = conn.execute(
-                """
+                f"""
                 SELECT domain FROM domains
                 WHERE (last_enriched IS NULL OR last_enriched = '')
                 AND website_status = 'alive'
-                AND COALESCE(score, 0) >= ?
+                AND COALESCE(score, 0) >= {ph}
                 ORDER BY created_at DESC
-                LIMIT ?
+                LIMIT {ph}
                 """,
                 (min_phase1_score, limit),
             ).fetchall()

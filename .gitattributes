@@ -1,0 +1,2 @@
+# Shell scripts must use LF so Linux containers (Render) can exec them.
+*.sh text eol=lf

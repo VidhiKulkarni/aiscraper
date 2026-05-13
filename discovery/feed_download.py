@@ -7,6 +7,8 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
+import importlib.util
+
 import requests
 
 from discovery.config import (
@@ -16,6 +18,10 @@ from discovery.config import (
     DOMAIN_METADATA_PROFILE_DIR,
     DOMAIN_METADATA_USE_BROWSER_SESSION,
 )
+
+
+def _playwright_installed() -> bool:
+    return importlib.util.find_spec("playwright") is not None
 
 
 def _is_zip_bytes(data: bytes) -> bool:
@@ -221,6 +227,12 @@ def download_url_to_csv(
             ) from e
 
     if use_browser_session:
+        if not _playwright_installed():
+            raise RuntimeError(
+                "DOMAIN_METADATA_USE_BROWSER_SESSION is enabled but Playwright is not installed in this image. "
+                "On Render, use DOMAIN_METADATA_COOKIE (Cookie from your browser on a successful .zip request) "
+                "or set DOMAIN_METADATA_USE_BROWSER_SESSION=0."
+            )
         data = _download_via_persistent_browser_session(url)
         content_type = "application/zip" if _is_zip_bytes(data) else "text/html"
     else:
@@ -255,6 +267,12 @@ def download_url_to_csv(
         and not use_browser_session
         and ("text/html" in content_type or _is_html_bytes(data))
     ):
+        if not _playwright_installed():
+            raise RuntimeError(
+                "DomainMetaData returned HTML (login or block) instead of a ZIP from this server. "
+                "Set DOMAIN_METADATA_COOKIE on Render: copy the full Cookie header from DevTools → Network "
+                "when your browser successfully loads the .zip. The production Docker image does not include Playwright."
+            )
         data = _download_via_persistent_browser_session(url)
         content_type = "application/zip" if _is_zip_bytes(data) else "text/html"
 

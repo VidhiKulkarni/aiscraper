@@ -56,6 +56,12 @@ def main(argv: list[str] | None = None) -> int:
     p1 = sub.add_parser("enrich-phase1", help="Fetch websites, filter, score (phase 1)")
     p1.add_argument("--limit", type=int, default=100)
     p1.add_argument("--threshold", type=int, default=40, help="Min filter score to keep")
+    p1.add_argument(
+        "--recheck-days",
+        type=int,
+        default=None,
+        help="Recheck domains with empty/dead websites last updated at least N days ago",
+    )
 
     p2 = sub.add_parser("enrich-phase2", help="External signals + advanced score")
     p2.add_argument("--limit", type=int, default=50)
@@ -90,7 +96,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "enrich-phase1":
-        n = run_phase1_enrichment(args.db, limit=args.limit, filter_score_threshold=args.threshold)
+        n = run_phase1_enrichment(
+            args.db,
+            limit=args.limit,
+            filter_score_threshold=args.threshold,
+            recheck_after_days=args.recheck_days,
+        )
         print(f"Updated {n} domains")
         return 0
 

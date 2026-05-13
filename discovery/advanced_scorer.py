@@ -48,18 +48,6 @@ class AdvancedStartupScorer:
     @staticmethod
     def _score_team(data: dict[str, Any]) -> int:
         score = 0
-        github_data = data.get("github") or {}
-        accounts = github_data.get("found_accounts") or []
-        if accounts:
-            score += min(10, len(accounts) * 3)
-
-        if (github_data.get("total_public_repos") or 0) > 5:
-            score += 5
-
-        if github_data.get("has_active_development"):
-            score += 10
-        if int(github_data.get("org_total_stars") or 0) > 50:
-            score += 8
 
         linkedin_data = data.get("linkedin") or {}
         if linkedin_data.get("found"):
@@ -89,10 +77,6 @@ class AdvancedStartupScorer:
         if linkedin.get("found"):
             score += 5
         if linkedin.get("founded_year"):
-            score += 5
-
-        gh = data.get("github") or {}
-        if gh.get("found"):
             score += 5
 
         socials = data.get("social_links") or {}

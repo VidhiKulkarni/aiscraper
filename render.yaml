@@ -1,0 +1,24 @@
+# Render Blueprint — connect this repo and deploy, or build/push the Dockerfile to Docker Hub
+# and create a Web Service → Existing image. See DEPLOY.md.
+services:
+  - type: web
+    name: ai-company-discovery
+    runtime: docker
+    region: oregon
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /_stcore/health
+    disk:
+      name: discovery-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: STARTUPS_DB_PATH
+        value: /data/startups.db
+      - key: DISCOVERY_DATA_DIR
+        value: /data
+      - key: DISCOVERY_RUN_SCHEDULER
+        value: "1"
+      # Optional: paste in dashboard if ingest is gated.
+      # - key: DOMAIN_METADATA_COOKIE
+      #   sync: false

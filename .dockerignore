@@ -1,0 +1,15 @@
+.git
+.venv
+venv
+__pycache__
+*.pyc
+.pytest_cache
+.streamlit
+.env
+*.db
+data/downloads
+data/domainmetadata_profile
+**/BrowserMetrics*
+ai_company_discovery.egg-info
+.cursor
+terminals

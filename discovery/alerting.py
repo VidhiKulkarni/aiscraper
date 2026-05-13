@@ -43,14 +43,20 @@ class AlertManager:
     def send_daily_digest(self, min_score: int = 75, hours: int = 24) -> bool:
         hours = max(1, min(int(hours), 24 * 30))
         with db_session(self.db_path) as conn:
+            is_pg = conn.__class__.__module__.startswith("psycopg")
+            created_filter = (
+                f"created_at >= (NOW() - INTERVAL '{hours} hours')"
+                if is_pg
+                else f"datetime(created_at) >= datetime('now', '-{hours} hours')"
+            )
             recent_high = pd.read_sql_query(
                 f"""
                 SELECT domain, html_title,
                        COALESCE(score_overall, score, 0) AS eff_score,
                        category, created_at
                 FROM domains
-                WHERE COALESCE(score_overall, score, 0) >= ?
-                AND datetime(created_at) >= datetime('now', '-{hours} hours')
+                WHERE COALESCE(score_overall, score, 0) >= {("%s" if is_pg else "?")}
+                AND {created_filter}
                 ORDER BY eff_score DESC
                 """,
                 conn,
