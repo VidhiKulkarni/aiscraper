@@ -19,6 +19,37 @@ def _is_postgres_conn(conn) -> bool:
     return conn.__class__.__module__.startswith("psycopg")
 
 
+def _normalize_domains(domains: list[str] | None) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for domain in domains or []:
+        d = str(domain or "").lower().strip()
+        if d and d not in seen:
+            seen.add(d)
+            out.append(d)
+    return out
+
+
+def _fetch_rows_for_domains(conn, domains: list[str], limit: int):
+    domains = _normalize_domains(domains)
+    if not domains:
+        return []
+    is_pg = _is_postgres_conn(conn)
+    ph = "%s" if is_pg else "?"
+    placeholders = ", ".join(ph for _ in domains)
+    return conn.execute(
+        f"""
+        SELECT id, domain, html_title, meta_description
+        FROM domains
+        WHERE domain IN ({placeholders})
+          AND {'COALESCE(BTRIM(website_status), \'\')' if is_pg else 'TRIM(COALESCE(website_status, \'\'))'} = ''
+        ORDER BY created_at DESC
+        LIMIT {ph}
+        """,
+        (*domains, limit),
+    ).fetchall()
+
+
 def _persist_row(
     conn,
     d: str,
@@ -96,6 +127,7 @@ def run_phase1_enrichment(
     limit: int = 100,
     filter_score_threshold: int = 40,
     recheck_after_days: int | None = None,
+    domains: list[str] | None = None,
 ) -> int:
     enricher = WebsiteEnricher()
     updated = 0
@@ -105,7 +137,9 @@ def run_phase1_enrichment(
         init_db(conn)
         migrate_domains_columns(conn)
         is_pg = _is_postgres_conn(conn)
-        if recheck_after_days is None:
+        if domains:
+            rows = _fetch_rows_for_domains(conn, domains, limit)
+        elif recheck_after_days is None:
             rows = conn.execute(
                 f"""
                 SELECT id, domain, html_title, meta_description

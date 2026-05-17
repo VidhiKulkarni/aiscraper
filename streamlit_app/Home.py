@@ -23,7 +23,7 @@ if str(_APP_DIR) not in sys.path:
 from deploy_gate import require_deploy_password
 from discovery.config import DATA_DIR, DEFAULT_DB_PATH, describe_database_for_ui, is_network_database_url
 from discovery.database import db_session, first_cell
-from discovery.domain_ingestion import DomainIngestor
+from discovery.domain_ingestion import DomainIngestor, extract_domains_from_source
 from discovery.enrichment_orchestrator import EnrichmentOrchestrator
 from discovery.pipeline_phase1 import run_phase1_enrichment
 from discovery.pipeline_phase1 import save_human_feedback
@@ -49,12 +49,38 @@ def save_human_feedback_bulk(db_path: str, domains: list[str], label: str) -> in
     return n
 
 
+def _df_from_query(conn, sql: str, params: tuple = ()) -> pd.DataFrame:
+    """Execute a query and return a DataFrame — works with both sqlite3 and psycopg3 dict_row."""
+    cur = conn.execute(sql, params) if params else conn.execute(sql)
+    cols = [d[0] for d in (cur.description or [])]
+    rows = cur.fetchall()
+    if not rows:
+        return pd.DataFrame(columns=cols)
+    if isinstance(rows[0], dict):
+        return pd.DataFrame(rows, columns=cols)
+    return pd.DataFrame([tuple(r) for r in rows], columns=cols)
+
+
 def _safe_text(val: object) -> str:
     if val is None:
         return ""
     if isinstance(val, float) and pd.isna(val):
         return ""
     return str(val).strip()
+
+
+def _safe_int(val: object, default: int = 0) -> int:
+    if val is None:
+        return default
+    try:
+        if isinstance(val, float) and pd.isna(val):
+            return default
+        text = str(val).strip()
+        if not text:
+            return default
+        return int(float(text))
+    except (TypeError, ValueError):
+        return default
 
 
 def _label_mask(df: pd.DataFrame, label_filter: list[str]) -> pd.Series:
@@ -128,6 +154,35 @@ def _fetch_labeled_metrics(conn) -> tuple[dict[str, int], list[tuple[int, float,
     return counts, precision_rows
 
 
+def _domains_where_clause(conn, domains: list[str]) -> tuple[str, tuple]:
+    domains = [str(d).lower().strip() for d in domains if str(d).strip()]
+    ph = "%s" if _is_postgres_conn(conn) else "?"
+    placeholders = ", ".join(ph for _ in domains)
+    return f"domain IN ({placeholders})", tuple(domains)
+
+
+def _phase2_candidates_for_domains(db_path: str, domains: list[str], limit: int) -> list[str]:
+    if not domains:
+        return []
+    with db_session(db_path) as conn:
+        where_clause, params = _domains_where_clause(conn, domains)
+        limit_ph = "%s" if _is_postgres_conn(conn) else "?"
+        rows = conn.execute(
+            f"""
+            SELECT domain
+            FROM domains
+            WHERE {where_clause}
+              AND website_status = 'alive'
+              AND COALESCE(score, 0) >= 40
+              AND COALESCE(TRIM(last_enriched), '') = ''
+            ORDER BY COALESCE(score, 0) DESC, updated_at DESC
+            LIMIT {limit_ph}
+            """,
+            params + (limit,),
+        ).fetchall()
+    return [str(r["domain"]) for r in rows]
+
+
 def _run_uploaded_feed_pipeline(
     db_path: str,
     uploaded: Any,
@@ -135,8 +190,8 @@ def _run_uploaded_feed_pipeline(
     phase1_limit: int,
     run_phase2: bool,
     phase2_limit: int,
-) -> tuple[int, int, int]:
-    """Save upload, ingest, phase 1; optionally phase 2. Returns (new_ingest_rows, phase1_updates, phase2_updates)."""
+) -> dict[str, Any]:
+    """Save upload, ingest, enrich uploaded domains only, and return upload-specific stats."""
     upload_dir = DATA_DIR / "uploads"
     upload_dir.mkdir(parents=True, exist_ok=True)
     raw_name = (getattr(uploaded, "name", None) or "feed.zip").strip() or "feed.zip"
@@ -145,15 +200,214 @@ def _run_uploaded_feed_pipeline(
         safe_name = "feed.zip"
     dest = upload_dir / f"ui_upload_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}_{safe_name}"
     dest.write_bytes(uploaded.getvalue())
+    uploaded_domains = extract_domains_from_source(dest)
+    unique_domains = len(uploaded_domains)
 
     ingest = DomainIngestor(db_path)
     n_new = ingest.ingest_daily_domains(dest)
-    n_p1 = run_phase1_enrichment(db_path, limit=max(1, int(phase1_limit)))
+    n_p1 = run_phase1_enrichment(
+        db_path,
+        limit=max(1, int(phase1_limit)),
+        domains=uploaded_domains,
+    )
     n_p2 = 0
     if run_phase2:
         orch = EnrichmentOrchestrator(db_path=db_path)
-        n_p2 = orch.enrich_new_domains_batch(limit=max(1, int(phase2_limit)), min_phase1_score=40)
-    return int(n_new), int(n_p1), int(n_p2)
+        p2_domains = _phase2_candidates_for_domains(db_path, uploaded_domains, max(1, int(phase2_limit)))
+        if p2_domains:
+            n_p2 = orch.batch_enrich(p2_domains)
+    return {
+        "file_name": safe_name,
+        "unique_domains": int(unique_domains),
+        "ingested": int(n_new),
+        "duplicates": max(0, int(unique_domains) - int(n_new)),
+        "phase1": int(n_p1),
+        "phase2": int(n_p2),
+        "uploaded_domains": uploaded_domains,
+    }
+
+
+def _fetch_domain_counts(db_path: str) -> dict[str, int]:
+    with db_session(db_path) as conn:
+        total = int(first_cell(conn.execute("SELECT COUNT(*) AS cnt FROM domains").fetchone()) or 0)
+        alive = int(
+            first_cell(
+                conn.execute("SELECT COUNT(*) AS cnt FROM domains WHERE website_status = 'alive'").fetchone()
+            )
+            or 0
+        )
+        pending = int(
+            first_cell(
+                conn.execute("SELECT COUNT(*) AS cnt FROM domains WHERE website_status IS NULL").fetchone()
+            )
+            or 0
+        )
+    return {"total": total, "alive": alive, "pending": pending}
+
+
+def _fetch_uploaded_results_df(db_path: str, domains: list[str], limit: int = 200) -> pd.DataFrame:
+    if not domains:
+        return pd.DataFrame()
+    with db_session(db_path) as conn:
+        where_clause, params = _domains_where_clause(conn, domains)
+        limit_ph = "%s" if _is_postgres_conn(conn) else "?"
+        return _df_from_query(
+            conn,
+            f"""
+            SELECT
+                domain,
+                html_title,
+                meta_description,
+                text_excerpt,
+                website_status,
+                COALESCE(score, 0) AS score,
+                score_rationale,
+                human_label,
+                registered_date,
+                created_at,
+                updated_at
+            FROM domains
+            WHERE {where_clause}
+            ORDER BY updated_at DESC, COALESCE(score, 0) DESC
+            LIMIT {limit_ph}
+            """,
+            params + (limit,),
+        )
+
+
+def _fetch_home_rows_df(conn, *, domains: list[str] | None = None, review_queue: bool = False, limit: int = 500) -> pd.DataFrame:
+    where_parts: list[str] = []
+    params: tuple = ()
+    if domains:
+        where_clause, domain_params = _domains_where_clause(conn, domains)
+        where_parts.append(where_clause)
+        params += domain_params
+    if review_queue:
+        where_parts.append("(human_label IS NULL OR TRIM(human_label) = '')")
+        where_parts.append("website_status IS NOT NULL")
+        where_parts.append("TRIM(website_status) != ''")
+
+    limit_ph = "%s" if _is_postgres_conn(conn) else "?"
+    sql = f"""
+        SELECT
+            domain,
+            registered_date,
+            html_title,
+            meta_description,
+            website_status,
+            has_about_page,
+            has_hiring_page,
+            has_github_link,
+            has_email_contact,
+            text_excerpt,
+            score,
+            score_rationale,
+            human_label,
+            created_at
+        FROM domains
+    """
+    if where_parts:
+        sql += " WHERE " + " AND ".join(where_parts)
+    sql += (
+        f" ORDER BY COALESCE(score, 0) DESC LIMIT {limit_ph}"
+        if review_queue
+        else f" ORDER BY created_at DESC LIMIT {limit_ph}"
+    )
+    return _df_from_query(conn, sql, params + (limit,))
+
+
+def _render_last_pipeline_result(db_path: str) -> None:
+    result = st.session_state.get("last_pipeline_result")
+    if not result:
+        return
+
+    counts = _fetch_domain_counts(db_path)
+    summary = (
+        f"Last run: **{result['file_name']}** at {result['completed_at']} UTC. "
+        f"File contained **{result['unique_domains']}** unique domains; inserted **{result['ingested']}** new "
+        f"and matched **{result['duplicates']}** already in the database. "
+        f"Phase 1 updated **{result['phase1']}** uploaded domains, phase 2 updated **{result['phase2']}**."
+    )
+    db_summary = (
+        f"Database now has **{counts['total']}** domains, **{counts['alive']}** marked alive, "
+        f"and **{counts['pending']}** still pending phase 1."
+    )
+
+    if result["ingested"] == 0 and result["phase1"] == 0 and result["phase2"] == 0:
+        st.warning(
+            summary
+            + " No visible change was made. This means the uploaded domains were already present and none of "
+            + "those uploaded rows were still pending enrichment.\n\n"
+            + db_summary
+        )
+    else:
+        st.success(summary + "\n\n" + db_summary)
+
+    preview = ", ".join((result.get("uploaded_domains") or [])[:10])
+    if preview:
+        st.caption(f"Parsed domain preview: `{preview}`")
+
+    upload_df = _fetch_uploaded_results_df(db_path, result.get("uploaded_domains") or [])
+    if not upload_df.empty:
+        upload_df = upload_df.copy()
+        upload_df["domain"] = upload_df["domain"].astype(str)
+        upload_df = upload_df[upload_df["domain"].str.contains(r"\.", regex=True, na=False)]
+        upload_df["score"] = pd.to_numeric(upload_df["score"], errors="coerce")
+        if upload_df.empty:
+            return
+        st.subheader("Last Upload Results")
+        st.caption("Most recently updated rows from the uploaded file.")
+        status_counts = upload_df["website_status"].fillna("pending").astype(str).value_counts()
+        mc1, mc2, mc3, mc4 = st.columns(4)
+        with mc1:
+            st.metric("Uploaded rows shown", len(upload_df))
+        with mc2:
+            st.metric("Alive", int(status_counts.get("alive", 0)))
+        with mc3:
+            st.metric("Pending", int(status_counts.get("pending", 0) + status_counts.get("None", 0)))
+        with mc4:
+            st.metric(
+                "Filtered/Parked",
+                int(status_counts.get("filtered_out", 0) + status_counts.get("parked", 0)),
+            )
+
+        compact_df = upload_df[
+            ["domain", "html_title", "website_status", "score", "human_label", "registered_date", "updated_at"]
+        ].copy()
+        compact_df["score"] = compact_df["score"].fillna(0).astype(int)
+        st.dataframe(compact_df, use_container_width=True, hide_index=True)
+
+        detail_options = compact_df["domain"].astype(str).tolist()
+        if detail_options:
+            selected_upload_domain = st.selectbox(
+                "Inspect uploaded domain",
+                detail_options,
+                key="last_upload_domain",
+            )
+            row = upload_df[upload_df["domain"] == selected_upload_domain].iloc[0]
+            score_val = row.get("score")
+            score_display = _safe_int(score_val)
+            c1, c2 = st.columns(2)
+            with c1:
+                st.write(f"**Domain:** `{selected_upload_domain}`")
+                st.write(f"**Title:** {_safe_text(row.get('html_title')) or '—'}")
+                st.write(f"**Status:** {_safe_text(row.get('website_status')) or 'pending'}")
+                st.write(f"**Score:** {score_display}/100")
+            with c2:
+                st.write(f"**Registered:** {_safe_text(row.get('registered_date')) or '—'}")
+                st.write(f"**Updated:** {_safe_text(row.get('updated_at')) or '—'}")
+                st.link_button("Open uploaded domain", f"https://{selected_upload_domain}")
+            st.write(f"**Rationale:** {_safe_text(row.get('score_rationale')) or 'Not enriched yet.'}")
+            st.write(f"**Description:** {_safe_text(row.get('meta_description')) or '—'}")
+            excerpt = _safe_text(row.get("text_excerpt"))
+            if excerpt:
+                st.text_area(
+                    "Uploaded domain excerpt",
+                    excerpt[:1200],
+                    height=140,
+                    disabled=True,
+                    key="last_upload_excerpt",
+                )
 
 
 def _render_feed_upload(db_path: str, *, expanded: bool) -> None:
@@ -199,16 +453,15 @@ def _render_feed_upload(db_path: str, *, expanded: bool) -> None:
         ):
             try:
                 with st.spinner("Running pipeline — this can take several minutes…"):
-                    n_i, n_p1, n_p2 = _run_uploaded_feed_pipeline(
+                    result = _run_uploaded_feed_pipeline(
                         db_path,
                         uploaded,
                         phase1_limit=int(p1_limit),
                         run_phase2=bool(run_p2),
                         phase2_limit=int(p2_limit),
                     )
-                st.success(
-                    f"Done — **{n_i}** new domains from file · **{n_p1}** phase-1 updates · **{n_p2}** phase-2 updates."
-                )
+                result["completed_at"] = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+                st.session_state["last_pipeline_result"] = result
                 st.rerun()
             except Exception as e:
                 st.error(f"{type(e).__name__}: {e}")
@@ -250,10 +503,16 @@ if view_mode == "Browse all":
     score_lo, score_hi = st.sidebar.slider("Score range", 0, 100, (0, 100))
     bulk_mode = st.sidebar.checkbox("Bulk label mode")
 
+last_upload_domains = st.session_state.get("last_pipeline_result", {}).get("uploaded_domains") or []
+only_last_upload = False
+if view_mode == "Browse all" and last_upload_domains:
+    only_last_upload = st.checkbox("Only last upload domains", value=True)
+
 with db_session(db_path) as conn:
     n_total = int(first_cell(conn.execute("SELECT COUNT(*) AS cnt FROM domains").fetchone()) or 0)
 
 _render_feed_upload(db_path, expanded=(n_total == 0))
+_render_last_pipeline_result(db_path)
 
 if n_total == 0:
     st.info(
@@ -285,64 +544,25 @@ with db_session(db_path) as conn:
         else:
             st.sidebar.write(f"Score {threshold}+: — (no real/spam labels yet)")
 
-    export_df = pd.read_sql_query(
+    export_df = _df_from_query(
+        conn,
         """
         SELECT domain, html_title, COALESCE(score, 0) AS score, human_label
         FROM domains
         WHERE human_label IS NOT NULL AND TRIM(human_label) != ''
         ORDER BY updated_at DESC
         """,
-        conn,
     )
 
-    browse_sql = """
-        SELECT
-            domain,
-            registered_date,
-            html_title,
-            meta_description,
-            website_status,
-            has_about_page,
-            has_hiring_page,
-            has_github_link,
-            has_email_contact,
-            text_excerpt,
-            score,
-            score_rationale,
-            human_label,
-            created_at
-        FROM domains
-        ORDER BY created_at DESC
-        LIMIT 500
-        """
-    queue_sql = """
-        SELECT
-            domain,
-            registered_date,
-            html_title,
-            meta_description,
-            website_status,
-            has_about_page,
-            has_hiring_page,
-            has_github_link,
-            has_email_contact,
-            text_excerpt,
-            score,
-            score_rationale,
-            human_label,
-            created_at
-        FROM domains
-        WHERE (human_label IS NULL OR TRIM(human_label) = '')
-          AND website_status IS NOT NULL
-          AND TRIM(website_status) != ''
-        ORDER BY COALESCE(score, 0) DESC
-        LIMIT 500
-        """
-
     if view_mode == "Review queue":
-        df = pd.read_sql_query(queue_sql, conn)
+        df = _fetch_home_rows_df(conn, review_queue=True, limit=500)
     else:
-        df = pd.read_sql_query(browse_sql, conn)
+        df = _fetch_home_rows_df(
+            conn,
+            domains=last_upload_domains if only_last_upload and last_upload_domains else None,
+            review_queue=False,
+            limit=500 if not (only_last_upload and last_upload_domains) else 5000,
+        )
 
 csv_bytes = export_df.to_csv(index=False).encode("utf-8")
 st.sidebar.download_button(
@@ -381,6 +601,9 @@ df["reasoning"] = scores[1]
 df["website_status"] = df["website_status"].fillna("pending")
 dims = df["reasoning"].apply(_parse_dims).apply(pd.Series)
 df = pd.concat([df, dims], axis=1)
+
+if view_mode == "Browse all" and only_last_upload and last_upload_domains:
+    df = df[df["domain"].isin(last_upload_domains)]
 
 pending = int(df["website_status"].eq("pending").sum()) if not df.empty else 0
 if view_mode == "Browse all" and pending:

@@ -17,6 +17,8 @@ if [ "${DISCOVERY_RUN_SCHEDULER:-1}" = "1" ]; then
     --server.port "$PORT" \
     --server.address 0.0.0.0 \
     --server.headless true \
+    --server.enableCORS false \
+    --server.enableXsrfProtection false \
     --browser.gatherUsageStats false &
   exec python scheduler.py
 else
@@ -24,5 +26,7 @@ else
     --server.port "$PORT" \
     --server.address 0.0.0.0 \
     --server.headless true \
+    --server.enableCORS false \
+    --server.enableXsrfProtection false \
     --browser.gatherUsageStats false
 fi

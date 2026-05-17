@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import re
 import zipfile
 import time
 from pathlib import Path
@@ -132,19 +134,81 @@ def _download_via_persistent_browser_session(url: str) -> bytes:
     return data
 
 
-def _pick_data_file_from_extracted_dir(directory: Path) -> Path:
-    # Prefer CSV when present; otherwise allow plain-text domain lists.
-    csvs = sorted(directory.rglob("*.csv"), key=lambda p: p.stat().st_size, reverse=True)
-    if not csvs:
-        csvs = sorted(directory.rglob("*.CSV"), key=lambda p: p.stat().st_size, reverse=True)
-    if csvs:
-        return csvs[0]
+def _looks_like_domain(value: str) -> bool:
+    s = (value or "").strip().lower()
+    if not s or " " in s:
+        return False
+    if "://" in s:
+        s = s.split("://", 1)[-1].split("/", 1)[0]
+    s = s.rstrip(".")
+    if "." not in s:
+        return False
+    return bool(re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", s))
 
-    txts = sorted(directory.rglob("*.txt"), key=lambda p: p.stat().st_size, reverse=True)
-    if not txts:
-        txts = sorted(directory.rglob("*.TXT"), key=lambda p: p.stat().st_size, reverse=True)
-    if txts:
-        return txts[0]
+
+def _score_candidate_file(path: Path) -> tuple[int, int, int]:
+    """
+    Score extracted candidate files by how much they look like a domain feed.
+    Higher is better: (domain_like_rows, filename_bonus, size_bytes)
+    """
+    filename = path.name.lower()
+    filename_bonus = 0
+    if "domain" in filename:
+        filename_bonus += 4
+    if "ai-domains" in filename or filename.startswith("ai-"):
+        filename_bonus += 4
+    if path.suffix.lower() == ".txt":
+        filename_bonus += 1
+
+    try:
+        if path.suffix.lower() == ".txt":
+            sample_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[:200]
+            domain_like_rows = sum(1 for line in sample_lines if _looks_like_domain(line.split("#", 1)[0].split(",", 1)[0]))
+            return (domain_like_rows, filename_bonus, int(path.stat().st_size))
+
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[:200]
+        if not lines:
+            return (0, filename_bonus, int(path.stat().st_size))
+        delimiter = "\t" if path.suffix.lower() == ".tsv" else ","
+        reader = csv.reader(lines, delimiter=delimiter)
+        rows = list(reader)
+        if not rows:
+            return (0, filename_bonus, int(path.stat().st_size))
+        header = [str(c or "").strip().lower() for c in rows[0]]
+        domain_idx = None
+        for i, col in enumerate(header):
+            if col in {"domain", "domain_name", "name", "hostname", "url", "website", "host", "site"}:
+                domain_idx = i
+                filename_bonus += 6
+                break
+
+        data_rows = rows[1:] if domain_idx is not None else rows
+        domain_like_rows = 0
+        for row in data_rows:
+            cells = [str(c or "").strip() for c in row]
+            if domain_idx is not None and domain_idx < len(cells):
+                if _looks_like_domain(cells[domain_idx]):
+                    domain_like_rows += 1
+            elif any(_looks_like_domain(cell) for cell in cells):
+                domain_like_rows += 1
+        return (domain_like_rows, filename_bonus, int(path.stat().st_size))
+    except Exception:
+        return (0, filename_bonus, int(path.stat().st_size))
+
+
+def _pick_data_file_from_extracted_dir(directory: Path) -> Path:
+    # Prefer the extracted file that most looks like a raw domain feed,
+    # not simply the biggest CSV/TXT in the archive.
+    candidates = list(directory.rglob("*.csv"))
+    candidates += list(directory.rglob("*.CSV"))
+    candidates += list(directory.rglob("*.txt"))
+    candidates += list(directory.rglob("*.TXT"))
+    candidates += list(directory.rglob("*.tsv"))
+    candidates += list(directory.rglob("*.TSV"))
+    if candidates:
+        unique_candidates = list(dict.fromkeys(candidates))
+        scored = sorted(unique_candidates, key=_score_candidate_file, reverse=True)
+        return scored[0]
 
     raise ValueError(f"No CSV/TXT found inside ZIP after extract: {directory}")
 

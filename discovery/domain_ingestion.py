@@ -43,6 +43,47 @@ def _pick_column(df: pd.DataFrame, candidates: list[str]) -> str | None:
     return None
 
 
+def extract_domains_from_source(path: str | Path) -> list[str]:
+    """Return unique normalized domains from a CSV/TSV/TXT or ZIP containing one."""
+    source = Path(path)
+    if not source.exists():
+        raise FileNotFoundError(f"CSV or ZIP not found: {source}")
+    if source.suffix.lower() == ".zip":
+        from discovery.feed_download import extract_zip_to_csv
+
+        source = extract_zip_to_csv(source)
+
+    if source.suffix.lower() == ".txt":
+        raw = source.read_text(encoding="utf-8", errors="replace").splitlines()
+        seen: set[str] = set()
+        out: list[str] = []
+        for line in raw:
+            d = _normalize_domain(line.split("#", 1)[0].split(",", 1)[0])
+            if d and "." in d and d not in seen:
+                seen.add(d)
+                out.append(d)
+        return out
+
+    df = _load_domain_table(source)
+    if df.empty:
+        return []
+    dom_col = _pick_column(
+        df,
+        ["domain", "domain_name", "name", "hostname", "url", "website", "host", "site"],
+    )
+    if not dom_col:
+        raise ValueError(f"CSV must include a domain column; got columns: {list(df.columns)}")
+
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in df[dom_col].tolist():
+        d = _normalize_domain(raw)
+        if d and "." in d and d not in seen:
+            seen.add(d)
+            out.append(d)
+    return out
+
+
 def _is_postgres_conn(conn: Any) -> bool:
     return conn.__class__.__module__.startswith("psycopg")
 
